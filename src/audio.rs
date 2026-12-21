@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, Host, StreamConfig};
 
+use crate::microfono::{self, Microfono};
 use crate::voz::Modulador;
 use crate::{Ajustes, Resultado};
 
 /// Muestras por bloque que se le piden al servidor de audio (5 ms a 48 kHz).
-const BLOQUE: usize = 256;
+pub const BLOQUE: usize = 256;
 
 pub fn listar() -> Resultado<()> {
     let host = cpal::default_host();
@@ -34,6 +35,43 @@ pub fn listar() -> Resultado<()> {
     Ok(())
 }
 
+/// Lado de salida de la cola entre el hilo del micrófono y el de reproducción.
+pub struct Reproductor {
+    cola: rtrb::Consumer<f32>,
+    sonando: bool,
+    cortes: Arc<AtomicU32>,
+}
+
+impl Reproductor {
+    /// Se llama una vez por bloque, antes de pedir sus muestras.
+    pub fn preparar(&mut self, pedidas: usize) {
+        let listas = self.cola.slots();
+        if !self.sonando {
+            self.sonando = listas >= pedidas + BLOQUE;
+        } else if listas < pedidas {
+            self.sonando = false;
+            self.cortes.fetch_add(1, Relaxed);
+        }
+        // Atraso acumulado (un tirón del sistema, o nadie estaba escuchando):
+        // se descarta para no sumar demora.
+        if self.sonando && listas > pedidas + 4 * BLOQUE {
+            for _ in 0..listas - pedidas - BLOQUE {
+                let _ = self.cola.pop();
+            }
+        }
+    }
+
+    pub fn siguiente(&mut self) -> f32 {
+        if self.sonando { self.cola.pop().unwrap_or(0.0) } else { 0.0 }
+    }
+}
+
+/// A dónde va la voz modulada.
+pub enum Destino<'a> {
+    Salida(Option<&'a str>),
+    MicrofonoVirtual,
+}
+
 fn elegir(host: &Host, id: Option<&str>, entrada: bool) -> Resultado<Device> {
     let cual = if entrada { "entrada" } else { "salida" };
     match id {
@@ -47,28 +85,39 @@ fn elegir(host: &Host, id: Option<&str>, entrada: bool) -> Resultado<Device> {
     }
 }
 
-pub fn en_vivo(ajustes: Ajustes, entrada: Option<&str>, salida: Option<&str>) -> Resultado<()> {
+pub fn en_vivo(ajustes: Ajustes, entrada: Option<&str>, destino: Destino) -> Resultado<()> {
     let host = cpal::default_host();
-    let mic = elegir(&host, entrada, true)?;
-    let parlante = elegir(&host, salida, false)?;
+    let mic = match (&destino, entrada) {
+        (Destino::MicrofonoVirtual, None) => {
+            elegir(&host, Some(&format!("pipewire:{}", microfono::entrada_real()?)), true)?
+        }
+        _ => elegir(&host, entrada, true)?,
+    };
     let conf_mic = mic.default_input_config()?;
-    let conf_sal = parlante.default_output_config()?;
-    let frecuencia = conf_sal.sample_rate();
+    let parlante = match destino {
+        Destino::Salida(id) => {
+            let d = elegir(&host, id, false)?;
+            let conf = d.default_output_config()?;
+            Some((d, conf))
+        }
+        Destino::MicrofonoVirtual => None,
+    };
+    let frecuencia = parlante.as_ref().map_or(conf_mic.sample_rate(), |(_, c)| c.sample_rate());
     let config = |canales| StreamConfig {
         channels: canales,
         sample_rate: frecuencia,
         buffer_size: BufferSize::Fixed(BLOQUE as u32),
     };
-    let (can_mic, can_sal) = (conf_mic.channels() as usize, conf_sal.channels() as usize);
+    let can_mic = conf_mic.channels() as usize;
 
     let mut modulador = ajustes.modulador(frecuencia);
     let latencia_ms =
         (modulador.latencia() + 3 * BLOQUE) as f32 * 1000.0 / frecuencia as f32;
 
     // Cola sin bloqueos entre los dos hilos de audio.
-    let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(frecuencia as usize / 4);
+    let (mut tx, cola) = rtrb::RingBuffer::<f32>::new(frecuencia as usize / 4);
     let cortes = Arc::new(AtomicU32::new(0));
-    let cortes_salida = cortes.clone();
+    let mut reproductor = Reproductor { cola, sonando: false, cortes: cortes.clone() };
 
     // Al cerrar los flujos cpal avisa «desconectado»; ese aviso no le sirve a nadie.
     let terminando = Arc::new(AtomicBool::new(false));
@@ -97,48 +146,42 @@ pub fn en_vivo(ajustes: Ajustes, entrada: Option<&str>, salida: Option<&str>) ->
         None,
     )?;
 
-    let mut sonando = false;
-    let flujo_sal = parlante.build_output_stream(
-        config(conf_sal.channels()),
-        move |datos: &mut [f32], _: &_| {
-            let pedidas = datos.len() / can_sal;
-            let listas = rx.slots();
-            if !sonando {
-                sonando = listas >= pedidas + BLOQUE;
-            } else if listas < pedidas {
-                sonando = false;
-                cortes_salida.fetch_add(1, Relaxed);
-            }
-            if !sonando {
-                datos.fill(0.0);
-                return;
-            }
-            // Atraso acumulado (un tirón del sistema): se descarta para no sumar demora.
-            if listas > pedidas + 4 * BLOQUE {
-                for _ in 0..listas - pedidas - BLOQUE {
-                    let _ = rx.pop();
-                }
-            }
-            for cuadro in datos.chunks_exact_mut(can_sal) {
-                cuadro.fill(rx.pop().unwrap_or(0.0));
-            }
-        },
-        avisar("salida"),
-        None,
-    )?;
-    flujo_mic.play()?;
-    flujo_sal.play()?;
-
     println!("Entrada: {}", mic.description()?.name());
-    println!("Salida:  {}", parlante.description()?.name());
+
+    // Se conservan hasta el final: al soltarlos se corta el audio.
+    let mut flujo_sal = None;
+    let mut virtual_ = None;
+    if let Some((d, conf)) = &parlante {
+        let can_sal = conf.channels() as usize;
+        let flujo = d.build_output_stream(
+            config(conf.channels()),
+            move |datos: &mut [f32], _: &_| {
+                reproductor.preparar(datos.len() / can_sal);
+                for cuadro in datos.chunks_exact_mut(can_sal) {
+                    cuadro.fill(reproductor.siguiente());
+                }
+            },
+            avisar("salida"),
+            None,
+        )?;
+        flujo.play()?;
+        flujo_sal = Some(flujo);
+        println!("Salida:  {}", d.description()?.name());
+        println!("Usá auriculares: con parlantes se acopla el micrófono.");
+    } else {
+        virtual_ = Some(Microfono::abrir(frecuencia, reproductor)?);
+        println!("Salida:  micrófono virtual «Mutavox»");
+        println!("Elegilo como micrófono en Discord o en el juego.");
+    }
+    flujo_mic.play()?;
+
     println!("Demora mínima: {latencia_ms:.0} ms (más la del servidor de audio) a {frecuencia} Hz");
-    println!("Usá auriculares: con parlantes se acopla el micrófono.");
     print!("Enter para terminar. ");
     io::stdout().flush()?;
     io::stdin().read_line(&mut String::new())?;
 
     terminando.store(true, Relaxed);
-    drop((flujo_mic, flujo_sal));
+    drop((flujo_mic, flujo_sal, virtual_));
     println!("Cortes de audio: {}", cortes.load(Relaxed));
     Ok(())
 }

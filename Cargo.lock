@@ -556,6 +556,7 @@ dependencies = [
  "clap",
  "cpal",
  "hound",
+ "pipewire",
  "rtrb",
 ]
 

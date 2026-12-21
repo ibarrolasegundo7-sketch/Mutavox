@@ -11,6 +11,9 @@ cargo build --release
 # Micrófono en vivo (con auriculares)
 ./target/release/mutavox vivo --tono -5 --formante -3
 
+# Como micrófono virtual: elegí «Mutavox» en Discord o en el juego
+./target/release/mutavox vivo --microfono --tono -5 --formante -3
+
 # Una grabación WAV (la salida es mono de 16 bits)
 ./target/release/mutavox archivo voz.wav salida.wav --tono 7 --formante 3
 

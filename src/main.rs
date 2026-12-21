@@ -1,5 +1,6 @@
 mod archivo;
 mod audio;
+mod microfono;
 mod voz;
 
 use std::path::PathBuf;
@@ -29,6 +30,9 @@ enum Orden {
         /// Id de la salida (ver `dispositivos`)
         #[arg(long)]
         salida: Option<String>,
+        /// Manda la voz a un micrófono virtual «Mutavox» para Discord, juegos, etc.
+        #[arg(short, long, conflicts_with = "salida")]
+        microfono: bool,
     },
     /// Modula una grabación WAV
     Archivo {
@@ -72,8 +76,13 @@ fn rango(texto: &str, limite: f32) -> Result<f32, String> {
 
 fn main() -> ExitCode {
     let resultado = match Cli::parse().orden {
-        Orden::Vivo { ajustes, entrada, salida } => {
-            audio::en_vivo(ajustes, entrada.as_deref(), salida.as_deref())
+        Orden::Vivo { ajustes, entrada, salida, microfono } => {
+            let destino = if microfono {
+                audio::Destino::MicrofonoVirtual
+            } else {
+                audio::Destino::Salida(salida.as_deref())
+            };
+            audio::en_vivo(ajustes, entrada.as_deref(), destino)
         }
         Orden::Archivo { origen, destino, ajustes } => {
             archivo::convertir(ajustes, &origen, &destino)
