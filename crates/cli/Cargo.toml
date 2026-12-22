@@ -1,0 +1,9 @@
+[package]
+name = "mutavox"
+description = "Mutavox en la terminal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mutavox-motor.workspace = true
+clap = { version = "4.6", features = ["derive"] }

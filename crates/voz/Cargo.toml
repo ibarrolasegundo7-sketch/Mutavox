@@ -1,0 +1,8 @@
+[package]
+name = "mutavox-voz"
+description = "Procesamiento de voz de Mutavox, sin audio ni sistema operativo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true

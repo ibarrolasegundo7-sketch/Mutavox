@@ -1,11 +1,12 @@
-[package]
-name = "mutavox"
-version = "0.1.0"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
 edition = "2024"
 
-[dependencies]
-clap = { version = "4.6", features = ["derive"] }
-cpal = { version = "0.18", features = ["pipewire"] }
-hound = "3.5"
-pipewire = { version = "0.10", features = ["v0_3_49"] }
-rtrb = "0.4"
+[workspace.dependencies]
+mutavox-voz = { path = "crates/voz" }
+mutavox-motor = { path = "crates/motor" }
+serde = { version = "1", features = ["derive"] }

@@ -14,6 +14,9 @@
 
 use std::f32::consts::PI;
 
+use crate::Voz;
+use crate::eco::Eco;
+
 const F0_MIN: f32 = 70.0;
 const F0_MAX: f32 = 500.0;
 /// Por encima de este valor de YIN se considera que no hay tono (s, f, ruido).
@@ -23,8 +26,11 @@ const UMBRAL_YIN: f32 = 0.12;
 /// Potencia por debajo de la cual se trata como silencio (unos -66 dBFS).
 const POTENCIA_MINIMA: f32 = 2.5e-7;
 
+/// Nota fija a la que habla el robot cuando no se cambia el tono.
+const F0_ROBOT: f32 = 110.0;
+
 /// Convierte semitonos en proporción de frecuencia.
-pub fn semitonos(st: f32) -> f32 {
+fn semitonos(st: f32) -> f32 {
     2f32.powf(st / 12.0)
 }
 
@@ -141,20 +147,26 @@ impl Detector {
         // Vértice de la parábola que pasa por los tres puntos del mínimo.
         let (a, b, c) = (self.curva[mejor - 1], self.curva[mejor], self.curva[mejor + 1]);
         let curvatura = a - 2.0 * b + c;
-        let ajuste = if curvatura > 1e-9 { (0.5 * (a - c) / curvatura).clamp(-0.5, 0.5) } else { 0.0 };
+        let ajuste =
+            if curvatura > 1e-9 { (0.5 * (a - c) / curvatura).clamp(-0.5, 0.5) } else { 0.0 };
         Some((mejor as f32 + ajuste) * f as f32)
     }
 }
 
 /// Modulador de voz mono en tiempo real. No reserva memoria después de `new`.
 pub struct Modulador {
+    /// Proporciones: 1.0 no cambia nada, 2.0 es una octava arriba.
     tono: f32,
     formante: f32,
+    robot: f32,
+    cantidad_eco: f32,
+    eco: Eco,
     entrada: Anillo,
     salida: Anillo,
     detector: Detector,
     periodo_max: f32,
     periodo_sordo: f32,
+    periodo_robot: f32,
     latencia: i64,
     /// Cantidad de muestras recibidas.
     ahora: i64,
@@ -167,19 +179,22 @@ pub struct Modulador {
 }
 
 impl Modulador {
-    /// `tono` y `formante` son proporciones: 1.0 no cambia nada, 2.0 es una octava arriba.
-    pub fn new(frecuencia: u32, tono: f32, formante: f32) -> Self {
+    pub fn new(frecuencia: u32, voz: Voz) -> Self {
         let fr = frecuencia as f32;
         let periodo_max = (fr / F0_MIN).ceil();
         let memoria = frecuencia as usize / 4;
-        Self {
-            tono: tono.clamp(0.25, 4.0),
-            formante: formante.clamp(0.5, 2.0),
+        let mut nuevo = Self {
+            tono: 1.0,
+            formante: 1.0,
+            robot: 0.0,
+            cantidad_eco: 0.0,
+            eco: Eco::new(fr),
             entrada: Anillo::new(memoria),
             salida: Anillo::new(memoria),
             detector: Detector::new(fr),
             periodo_max,
             periodo_sordo: fr * 0.006,
+            periodo_robot: fr / F0_ROBOT,
             // Medio grano de salida + medio grano de entrada + margen de la marca.
             latencia: (periodo_max * 2.3).ceil() as i64 + 8,
             ahora: 0,
@@ -187,7 +202,19 @@ impl Modulador {
             periodo: fr * 0.006,
             sonoro: false,
             proximo: 0.0,
-        }
+        };
+        nuevo.fijar(voz);
+        nuevo
+    }
+
+    /// Cambia la voz sobre la marcha. No produce chasquidos: el tono y los formantes
+    /// se aplican desde el grano siguiente, y cada grano entra y sale de a poco.
+    pub fn fijar(&mut self, voz: Voz) {
+        let voz = voz.acotada();
+        self.tono = semitonos(voz.tono);
+        self.formante = semitonos(voz.formante);
+        self.robot = voz.robot;
+        self.cantidad_eco = voz.eco;
     }
 
     /// Demora propia del algoritmo, en muestras.
@@ -205,8 +232,8 @@ impl Modulador {
                 self.poner_grano();
             }
             let y = self.salida.en(pos);
-            *x = y.clamp(-1.0, 1.0);
-            *y = 0.0;
+            let seca = std::mem::take(y);
+            *x = self.eco.procesar(seca, self.cantidad_eco).clamp(-1.0, 1.0);
         }
     }
 
@@ -216,7 +243,10 @@ impl Modulador {
         }
 
         // El ruido (s, f, aire) no tiene tono: repetir granos le daría uno artificial.
-        let separacion = if self.sonoro { self.periodo / self.tono } else { self.periodo };
+        let natural = if self.sonoro { self.periodo / self.tono } else { self.periodo };
+        // El robot habla siempre en la misma nota; en el medio, la entonación se achata.
+        let separacion =
+            natural.powf(1.0 - self.robot) * (self.periodo_robot / self.tono).powf(self.robot);
         let medio = (self.periodo / self.formante).min(self.periodo_max);
         let ganancia = (separacion / medio).sqrt().clamp(0.4, 1.5);
 
@@ -291,7 +321,10 @@ impl Modulador {
     /// Energía en un cuarto de período alrededor de `centro`.
     fn energia_local(&self, centro: i64) -> f32 {
         let radio = (self.periodo * 0.125) as i64;
-        (centro - radio..=centro + radio).step_by(4).map(|i| self.entrada.leer(i).powi(2)).sum::<f32>()
+        (centro - radio..=centro + radio)
+            .step_by(4)
+            .map(|i| self.entrada.leer(i).powi(2))
+            .sum::<f32>()
             * 2.0
     }
 }
@@ -308,7 +341,12 @@ mod pruebas {
         let mut x: Vec<f32> = (0..(FR as f32 * segundos) as usize)
             .map(|_| {
                 fase += f0 / FR as f32;
-                if fase >= 1.0 { fase -= 1.0; 1.0 } else { 0.0 }
+                if fase >= 1.0 {
+                    fase -= 1.0;
+                    1.0
+                } else {
+                    0.0
+                }
             })
             .collect();
         for (f, ancho) in [(700.0, 110.0), (1200.0, 130.0)] {
@@ -326,9 +364,14 @@ mod pruebas {
         x.iter().map(|m| 0.5 * m / pico).collect()
     }
 
+    /// Voz a partir de proporciones.
+    fn voz(tono: f32, formante: f32) -> Voz {
+        Voz::new(12.0 * tono.log2(), 12.0 * formante.log2())
+    }
+
     fn pasar(x: &[f32], tono: f32, formante: f32) -> Vec<f32> {
         let mut y = x.to_vec();
-        Modulador::new(FR, tono, formante).procesar(&mut y);
+        Modulador::new(FR, voz(tono, formante)).procesar(&mut y);
         y
     }
 
@@ -405,7 +448,7 @@ mod pruebas {
     #[test]
     fn sin_cambios_devuelve_la_misma_voz() {
         let x = vocal(130.0, 1.0);
-        let l = Modulador::new(FR, 1.0, 1.0).latencia();
+        let l = Modulador::new(FR, voz(1.0, 1.0)).latencia();
         let y = pasar(&x, 1.0, 1.0);
         // La salida puede quedar corrida hasta un ciclo respecto de la latencia nominal.
         let e = (l - 370..l + 370)
@@ -423,7 +466,7 @@ mod pruebas {
         let x = vocal(130.0, 0.5);
         let entero = pasar(&x, 1.5, 1.2);
         let mut partido = x.clone();
-        let mut m = Modulador::new(FR, 1.5, 1.2);
+        let mut m = Modulador::new(FR, voz(1.5, 1.2));
         for (i, resto) in partido.chunks_mut(37).enumerate() {
             let corte = i % resto.len();
             let (a, b) = resto.split_at_mut(corte);
@@ -457,5 +500,62 @@ mod pruebas {
             println!("ruido tono={t} formante={f}: {nivel:+.1} dB");
             assert!(nivel.abs() < 6.0, "{nivel}");
         }
+    }
+
+    #[test]
+    fn el_robot_habla_en_una_sola_nota() {
+        for f0 in [100.0, 150.0, 210.0] {
+            let mut y = vocal(f0, 1.5);
+            Modulador::new(FR, Voz { robot: 1.0, ..Voz::default() }).procesar(&mut y);
+            let p = pureza(&y[24_000..], F0_ROBOT);
+            println!("robot f0={f0}: pureza en 110 Hz={p:.3}");
+            assert!(p > 0.9, "f0={f0} pureza={p}");
+        }
+    }
+
+    #[test]
+    fn el_eco_repite_y_se_apaga() {
+        let mut y = vocal(130.0, 0.3);
+        y.resize(FR as usize * 5, 0.0);
+        let mut m = Modulador::new(FR, Voz { eco: 1.0, ..Voz::default() });
+        m.procesar(&mut y);
+        let tramo = |s: f32| {
+            let i = (s * FR as f32) as usize + m.latencia();
+            rms(&y[i..i + 4800])
+        };
+        let (voz, primera, segunda) = (tramo(0.1), tramo(0.4), tramo(0.64));
+        println!("eco: voz {voz:.3}, primera {primera:.3}, segunda {segunda:.3}");
+        assert!(primera > 0.3 * voz && segunda < 0.8 * primera && segunda > 0.05 * voz);
+        assert!(rms(&y[y.len() - 4800..]) < 1e-3);
+    }
+
+    #[test]
+    fn cambiar_la_voz_en_vivo_no_hace_chasquidos() {
+        // Un chasquido es un salto mucho mayor que los de la propia voz.
+        let salto = |x: &[f32]| x.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0f32, f32::max);
+        let voces = [
+            Voz::new(-8.0, -6.0),
+            Voz { eco: 1.0, ..Voz::new(9.0, 7.0) },
+            Voz { robot: 1.0, ..Voz::new(0.0, 0.0) },
+            Voz::new(3.0, 8.5),
+        ];
+        let x = vocal(130.0, 2.0);
+        let quietas = voces
+            .iter()
+            .map(|&v| {
+                let mut y = x.clone();
+                Modulador::new(FR, v).procesar(&mut y);
+                salto(&y[24_000..])
+            })
+            .fold(0f32, f32::max);
+        let mut y = x.clone();
+        let mut m = Modulador::new(FR, voces[0]);
+        for (i, bloque) in y.chunks_mut(256).enumerate() {
+            m.fijar(voces[i / 7 % voces.len()]);
+            m.procesar(bloque);
+        }
+        let cambiando = salto(&y[24_000..]);
+        println!("salto máximo: fija {quietas:.3}, cambiando {cambiando:.3}");
+        assert!(cambiando < 1.5 * quietas);
     }
 }

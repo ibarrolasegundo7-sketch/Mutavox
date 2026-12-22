@@ -1,0 +1,22 @@
+[package]
+name = "mutavox-app"
+description = "Mutavox de escritorio"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Maneja la ventana desde un guion, para probarla. No va en la versión normal.
+guion = []
+
+[dependencies]
+mutavox-motor.workspace = true
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

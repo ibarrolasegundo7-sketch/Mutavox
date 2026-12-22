@@ -18,7 +18,7 @@ use crate::Resultado;
 use crate::audio::{BLOQUE, Reproductor};
 
 /// Distinto de "mutavox", que es como cpal llama a sus propios flujos.
-const NODO: &str = "mutavox_mic";
+pub const NODO: &str = "mutavox_mic";
 
 pub struct Microfono {
     cerrar: pw::channel::Sender<()>,
@@ -154,6 +154,21 @@ fn publicar(
 /// Hay que fijarlo antes de publicar el nuestro: si el usuario eligió Mutavox como
 /// predeterminado, seguir "el predeterminado" lo haría escucharse a sí mismo.
 pub fn entrada_real() -> Resultado<String> {
+    // Si recién cerramos nuestro micrófono y era el predeterminado, el sistema
+    // tarda un momento en volver al real.
+    for _ in 0..10 {
+        match predeterminada()? {
+            Some(n) if n == NODO => std::thread::sleep(Duration::from_millis(100)),
+            Some(n) => return Ok(n),
+            None => {
+                return Err("no hay ningún micrófono predeterminado; elegí uno".into());
+            }
+        }
+    }
+    Err("Mutavox ya está abierto en otra ventana; cerrala primero".into())
+}
+
+fn predeterminada() -> Resultado<Option<String>> {
     pw::init();
     let bucle = pw::main_loop::MainLoopRc::new(None)?;
     let contexto = pw::context::ContextRc::new(&bucle, None)?;
@@ -206,13 +221,8 @@ pub fn entrada_real() -> Resultado<String> {
         bucle.run();
     }
 
-    match nombre.take() {
-        Some(n) if n == NODO => {
-            Err("Mutavox ya está corriendo como micrófono; cerrá la otra ventana primero".into())
-        }
-        Some(n) => Ok(n),
-        None => Err("no hay ningún micrófono predeterminado; elegí uno con --entrada".into()),
-    }
+    let encontrado = nombre.take();
+    Ok(encontrado)
 }
 
 /// Extrae el nombre de `{"name":"..."}`. Los nombres de nodo no llevan comillas.
